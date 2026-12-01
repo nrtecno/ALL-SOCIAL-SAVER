@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import uuid
@@ -33,6 +34,13 @@ CHANNEL = os.environ.get("CHANNEL", "@nr_hackz")
 TURSO_URL = os.environ["TURSO_URL"].replace("libsql://", "https://").rstrip("/")
 TURSO_TOKEN = os.environ["TURSO_TOKEN"]
 PORT = int(os.environ.get("PORT", "10000"))
+
+# Cookies (Render Secret File: /etc/secrets/cookies.txt)
+_COOKIES_SRC = os.environ.get("COOKIES_FILE", "/etc/secrets/cookies.txt")
+COOKIES = None
+if os.path.exists(_COOKIES_SRC):
+    COOKIES = "/tmp/cookies.txt"
+    shutil.copy(_COOKIES_SRC, COOKIES)  # writable copy, kyunki secret file read-only hoti hai
 
 _http = httpx.AsyncClient(timeout=20)
 
@@ -75,6 +83,8 @@ async def del_user(uid: int):
 
 URL_RE = re.compile(r"https?://\S+")
 YT_RE = re.compile(r"(youtube\.com|youtu\.be)", re.I)
+IG_RE = re.compile(r"instagram\.com", re.I)
+MEDIA_EXT = ("mp4", "mov", "mkv", "webm", "mp3", "m4a", "jpg", "jpeg", "png", "webp")
 MAX_SIZE = 50 * 1024 * 1024  # Telegram Bot API upload limit
 
 QUALITIES = [("144p", "144"), ("360p", "360"), ("720p", "720"),
@@ -164,6 +174,8 @@ def do_download(url: str, mode: str, tmpdir: str):
         "noplaylist": True,
         "merge_output_format": "mp4",
     }
+    if COOKIES:
+        opts["cookiefile"] = COOKIES
     if mode == "audio":
         opts["format"] = "bestaudio/best"
         opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
@@ -179,11 +191,37 @@ def do_download(url: str, mode: str, tmpdir: str):
     return sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir))
 
 
+def do_gallery(url: str, tmpdir: str):
+    cmd = ["gallery-dl", "-D", tmpdir]
+    if COOKIES:
+        cmd += ["--cookies", COOKIES]
+    cmd.append(url)
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+    log.info("gallery-dl: %s", (r.stderr or r.stdout)[-300:])
+    return sorted(os.path.join(tmpdir, f) for f in os.listdir(tmpdir)
+                  if f.rsplit(".", 1)[-1].lower() in MEDIA_EXT)
+
+
+def fetch(url: str, mode: str, tmpdir: str):
+    try:
+        files = do_download(url, mode, tmpdir)
+        if files:
+            return files
+    except Exception as e:
+        if not IG_RE.search(url):
+            raise
+        log.info("yt-dlp fail (%s), gallery-dl try kar raha hu", str(e)[:120])
+    files = do_gallery(url, tmpdir)
+    if not files:
+        raise RuntimeError("Media nahi mila. Post private ho sakta hai ya cookies expire ho gayi.")
+    return files
+
+
 async def process(message, context, url: str, mode: str):
     status = await message.reply_text("⏳ Download ho raha hai...")
     tmpdir = tempfile.mkdtemp()
     try:
-        files = await asyncio.to_thread(do_download, url, mode, tmpdir)
+        files = await asyncio.to_thread(fetch, url, mode, tmpdir)
         if not files:
             await status.edit_text("❌ Kuch download nahi hua.")
             return
@@ -202,7 +240,11 @@ async def process(message, context, url: str, mode: str):
                 elif ext in ("mp3", "m4a", "ogg", "opus"):
                     await message.reply_audio(fh)
                 elif ext in ("jpg", "jpeg", "png", "webp"):
-                    await message.reply_photo(fh)
+                    try:
+                        await message.reply_photo(fh)
+                    except TelegramError:
+                        fh.seek(0)
+                        await message.reply_document(fh)
                 else:
                     await message.reply_document(fh)
             sent += 1
@@ -318,3 +360,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+                       
